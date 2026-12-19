@@ -24,7 +24,7 @@ def fake_item(n, **overrides):
         "date_of_creation": f"2026-01-{n:02d}",
         "sic_codes": ["62012"],
         "registered_office_address": {
-            "address_line_1": "1 Private Street",
+            "address_line_1": f"{n} Private Street",
             "locality": "Manchester",
             "postal_code": "M4 1AB",
         },
@@ -99,7 +99,8 @@ class RealWorldRegressionTests(unittest.TestCase):
                     api=api, key_loader=lambda: "k")
         self.assertEqual([r["incorporated"] for r in rows],
                          ["2026-01-30", "2026-01-29", "2026-01-28", "2026-01-27", "2026-01-26"])
-        self.assertIn("Scanned 30 companies, kept the newest 5", err.getvalue())
+        self.assertIn("Scanned 30 companies (registered 2026-01-01 to 2026-01-30)", err.getvalue())
+        self.assertIn("Kept the newest 5", err.getvalue())
 
     def test_leads_fetches_more_than_limit_before_sorting(self):
         api = mock.Mock(return_value={"items": []})
@@ -119,6 +120,61 @@ class RealWorldRegressionTests(unittest.TestCase):
                 ["leads", "--city", "Manchester", "--postcode-area", "M", "--out", f"{tmp}/a.csv"],
                 api=api, key_loader=lambda: "k")
         self.assertEqual([r["company_number"] for r in rows], ["00000001"])
+
+
+class SharedAddressTests(unittest.TestCase):
+    def crowded(self, count, **extra):
+        items = []
+        for n in range(1, count + 1):
+            item = fake_item(n)
+            item["registered_office_address"].update(
+                {"address_line_1": "Unit 9 Formation House", "postal_code": "M40 2XX"})
+            item.update(extra)
+            items.append(item)
+        return items
+
+    def test_drops_addresses_shared_by_more_than_limit(self):
+        items = self.crowded(5) + [fake_item(20), fake_item(21)]
+        kept, dropped = ch_leads.drop_crowded_addresses(items, 3)
+        self.assertEqual(dropped, 5)
+        self.assertEqual([i["company_number"] for i in kept], ["00000020", "00000021"])
+
+    def test_keeps_addresses_at_the_limit(self):
+        kept, dropped = ch_leads.drop_crowded_addresses(self.crowded(3), 3)
+        self.assertEqual((len(kept), dropped), (3, 0))
+
+    def test_zero_turns_it_off(self):
+        kept, dropped = ch_leads.drop_crowded_addresses(self.crowded(10), 0)
+        self.assertEqual((len(kept), dropped), (10, 0))
+
+    def test_address_key_ignores_case_and_postcode_spacing(self):
+        a = {"registered_office_address": {"address_line_1": "1 High St", "postal_code": "m4 1ab"}}
+        b = {"registered_office_address": {"address_line_1": " 1 HIGH ST ", "postal_code": "M41AB"}}
+        self.assertEqual(ch_leads.address_key(a), ch_leads.address_key(b))
+        self.assertIsNone(ch_leads.address_key({}))
+
+    def test_missing_addresses_are_never_treated_as_shared(self):
+        items = [{"company_number": str(n), "company_name": "X"} for n in range(10)]
+        kept, dropped = ch_leads.drop_crowded_addresses(items, 3)
+        self.assertEqual((len(kept), dropped), (10, 0))
+
+    def test_cli_reports_dropped_companies(self):
+        items = self.crowded(5) + [fake_item(20)]
+        api = mock.Mock(return_value={"items": items})
+        with tempfile.TemporaryDirectory() as tmp:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rows = ch_leads.main(["leads", "--city", "Manchester", "--out", f"{tmp}/a.csv"],
+                                     api=api, key_loader=lambda: "k")
+        self.assertEqual(len(rows), 1)
+        self.assertIn("Dropped 5 at registered addresses shared by more than 3", err.getvalue())
+
+    def test_cli_option_disables_filter(self):
+        api = mock.Mock(return_value={"items": self.crowded(5)})
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()):
+            rows = ch_leads.main(["leads", "--city", "Manchester", "--max-per-address", "0",
+                                  "--out", f"{tmp}/a.csv"], api=api, key_loader=lambda: "k")
+        self.assertEqual(len(rows), 5)
 
 
 class SearchTests(unittest.TestCase):
@@ -236,7 +292,8 @@ class CliTests(unittest.TestCase):
             text = target.read_text()
         self.assertEqual([r["company_number"] for r in rows], ["00000009", "00000005", "00000003"])
         self.assertEqual(len(out.strip().splitlines()), 2)
-        self.assertIn("Scanned 3 companies, kept the newest 3", err)
+        self.assertIn("Scanned 3 companies", err)
+        self.assertIn("Kept the newest 3", err)
         self.assertEqual(api.call_args[0][1]["location"], "Manchester")
         self.assertNotIn("Private Street", text)
 

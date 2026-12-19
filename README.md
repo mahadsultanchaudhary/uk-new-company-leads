@@ -54,6 +54,10 @@ The API returns the oldest matches first, so `leads` fetches up to `--scan` matc
 
 `--city` is a text match on the registered address, so "Manchester" can also match something like "Manchester Road, Bolton". `--postcode-area` keeps only the right postcodes. Common areas: Manchester `M`, Birmingham `B`, Leeds `LS`, Liverpool `L`, Sheffield `S`, Bristol `BS`, Glasgow `G`, Edinburgh `EH`, Newcastle `NE`, Nottingham `NG`. Use a comma for more than one, e.g. `M,SK`.
 
+**Coverage:** the tool prints the date range it scanned. If it says the scan limit was reached, use a shorter window, for example `--days 7`, so you see every match.
+
+**Lead quality:** some registered addresses are shared by many brand-new companies, for example formation-agent addresses and batches of online shops. `--max-per-address` (default 3) drops any address used by more than that many new companies in the scan. Set it to `0` to keep everything. This is a quality filter, not an accusation: never call any company in your emails a shell or suspicious.
+
 If a company's "town" field holds a street or estate name, the tool leaves the town blank and the output shows only the postcode district.
 
 `--kind` can be `accountants`, `insurance` or `webdesign`. The SIC codes behind each are approximate, so check a few results by eye.

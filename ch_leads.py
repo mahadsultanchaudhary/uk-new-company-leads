@@ -30,6 +30,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import Counter
 from pathlib import Path
 
 API_URL = "https://api.company-information.service.gov.uk/advanced-search/companies"
@@ -227,6 +228,27 @@ def parse_areas(value):
     return [a.strip() for a in value.split(",") if a.strip()] if value else None
 
 
+def address_key(item):
+    """Normalised registered-office key, used only to spot shared addresses."""
+    address = item.get("registered_office_address") or {}
+    line = (address.get("address_line_1") or "").strip().lower()
+    postcode = (address.get("postal_code") or "").strip().upper().replace(" ", "")
+    return (line, postcode) if (line or postcode) else None
+
+
+def drop_crowded_addresses(items, max_per_address):
+    """Drop companies whose registered office is shared by more than N new companies.
+
+    Batch-registered shells and formation-agent addresses make poor leads.
+    Returns (kept_items, dropped_count). max_per_address <= 0 disables the filter.
+    """
+    if max_per_address <= 0:
+        return items, 0
+    counts = Counter(k for k in map(address_key, items) if k)
+    kept = [i for i in items if counts.get(address_key(i), 0) <= max_per_address]
+    return kept, len(items) - len(kept)
+
+
 def cmd_leads(args, key, api):
     today = dt.date.today()
     # The API does not return newest first, so fetch up to --scan matches,
@@ -241,6 +263,8 @@ def cmd_leads(args, key, api):
         api=api,
     )
     scanned = len(items)
+    dates = sorted(i["date_of_creation"] for i in items if i.get("date_of_creation"))
+    items, crowded = drop_crowded_addresses(items, args.max_per_address)
     rows = [shape(item) for item in items]
     areas = parse_areas(args.postcode_area)
     rows = [r for r in rows if in_postcode_areas(r["postcode_district"], areas)]
@@ -250,11 +274,16 @@ def cmd_leads(args, key, api):
     rows = rows[: args.limit]
     out = args.out or f"out/leads_{args.city.lower().replace(' ', '_')}_{today}.csv"
     write_csv(rows, out)
-    print(f"Scanned {scanned} companies, kept the newest {len(rows)}. Saved to {out}",
-          file=sys.stderr)
+    span = f" (registered {dates[0]} to {dates[-1]})" if dates else ""
+    print(f"Scanned {scanned} companies{span}.", file=sys.stderr)
+    if crowded:
+        print(f"Dropped {crowded} at registered addresses shared by more than "
+              f"{args.max_per_address} new companies (use --max-per-address 0 to keep them).",
+              file=sys.stderr)
+    print(f"Kept the newest {len(rows)}. Saved to {out}", file=sys.stderr)
     if scanned >= max(args.scan, args.limit):
-        print("Note: the scan limit was reached, so older matches may be missing. "
-              "Raise --scan or narrow --days.", file=sys.stderr)
+        print("Note: the scan limit was reached, so the list may be missing companies. "
+              "Use a shorter --days (7 is a good start) or raise --scan.", file=sys.stderr)
     if args.sample and rows:
         print(sample_text(rows, args.sample))
     return rows
@@ -296,6 +325,9 @@ def build_parser():
     leads.add_argument("--scan", type=int, default=1000,
                        help="how many matches to fetch before sorting (default 1000)")
     leads.add_argument("--postcode-area", help="keep only these areas, e.g. M or M,SK")
+    leads.add_argument("--max-per-address", type=int, default=3,
+                       help="drop addresses shared by more than N new companies "
+                            "(default 3, 0 turns it off)")
     leads.add_argument("--sample", type=int, default=0, help="print N lines for an email")
     leads.add_argument("--exclude-dormant", action="store_true", help="drop SIC 99999")
     leads.add_argument("--out")
