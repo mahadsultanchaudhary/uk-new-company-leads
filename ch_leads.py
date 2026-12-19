@@ -24,6 +24,7 @@ import csv
 import datetime as dt
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -43,6 +44,15 @@ KINDS = {
     "webdesign": ["62012", "73110"],             # software dev, advertising agencies
 }
 DORMANT_SIC = "99999"
+
+# Some companies type a street or estate name into the "town" field. Words like
+# these mean the value is not a town, so it is dropped from the output.
+STREETISH = {
+    "road", "street", "lane", "avenue", "park", "estate", "centre", "center", "house",
+    "unit", "business", "industrial", "enterprise", "building", "floor", "court", "close",
+    "place", "square", "works", "mill", "yard", "way", "drive", "terrace", "wharf", "quay",
+    "tower", "plaza", "suite", "trading",
+}
 
 CSV_FIELDS = [
     "company_name",
@@ -153,6 +163,23 @@ def postcode_district(postcode):
     return pc[:-3] if len(pc) > 3 else pc
 
 
+def clean_town(text):
+    """Return the town only if it really looks like one, else an empty string."""
+    value = (text or "").strip()
+    if not value or len(value) > 30 or any(ch.isdigit() for ch in value):
+        return ""
+    if set(re.findall(r"[a-z]+", value.lower())) & STREETISH:
+        return ""
+    return value
+
+
+def in_postcode_areas(district, areas):
+    """True if a district like 'M40' belongs to one of the areas, e.g. ['M', 'SK']."""
+    if not areas:
+        return True
+    return any(re.fullmatch(re.escape(a.upper()) + r"\d.*", district or "") for a in areas)
+
+
 def shape(item):
     address = item.get("registered_office_address") or {}
     number = item.get("company_number", "")
@@ -161,7 +188,7 @@ def shape(item):
         "company_number": number,
         "incorporated": item.get("date_of_creation", ""),
         "sic_codes": ";".join(item.get("sic_codes") or []),
-        "town": address.get("locality", ""),
+        "town": clean_town(address.get("locality")),
         "postcode_district": postcode_district(address.get("postal_code")),
         "companies_house_url": PROFILE_URL + number if number else "",
     }
@@ -196,24 +223,38 @@ def parse_sic(value):
     return [code.strip() for code in value.split(",") if code.strip()] if value else None
 
 
+def parse_areas(value):
+    return [a.strip() for a in value.split(",") if a.strip()] if value else None
+
+
 def cmd_leads(args, key, api):
     today = dt.date.today()
+    # The API does not return newest first, so fetch up to --scan matches,
+    # sort here, and only then keep the newest --limit.
     items = search(
         key,
         location=args.city,
         sic_codes=parse_sic(args.sic),
         incorporated_from=today - dt.timedelta(days=args.days),
         incorporated_to=today,
-        limit=args.limit,
+        limit=max(args.scan, args.limit),
         api=api,
     )
+    scanned = len(items)
     rows = [shape(item) for item in items]
+    areas = parse_areas(args.postcode_area)
+    rows = [r for r in rows if in_postcode_areas(r["postcode_district"], areas)]
     if args.exclude_dormant:
         rows = [r for r in rows if r["sic_codes"] != DORMANT_SIC]
     rows.sort(key=lambda r: r["incorporated"], reverse=True)
+    rows = rows[: args.limit]
     out = args.out or f"out/leads_{args.city.lower().replace(' ', '_')}_{today}.csv"
     write_csv(rows, out)
-    print(f"Found {len(rows)} companies. Saved to {out}", file=sys.stderr)
+    print(f"Scanned {scanned} companies, kept the newest {len(rows)}. Saved to {out}",
+          file=sys.stderr)
+    if scanned >= max(args.scan, args.limit):
+        print("Note: the scan limit was reached, so older matches may be missing. "
+              "Raise --scan or narrow --days.", file=sys.stderr)
     if args.sample and rows:
         print(sample_text(rows, args.sample))
     return rows
@@ -230,6 +271,8 @@ def cmd_recipients(args, key, api):
         api=api,
     )
     rows = [shape(item) for item in items]
+    areas = parse_areas(args.postcode_area)
+    rows = [r for r in rows if in_postcode_areas(r["postcode_district"], areas)]
     out = args.out or f"out/recipients_{args.kind}_{args.city.lower().replace(' ', '_')}_{today}.csv"
     write_csv(rows, out)
     print(
@@ -249,7 +292,10 @@ def build_parser():
     leads.add_argument("--city", required=True)
     leads.add_argument("--days", type=int, default=30, help="how far back (default 30)")
     leads.add_argument("--sic", help="comma-separated SIC codes, e.g. 47910,56101")
-    leads.add_argument("--limit", type=int, default=100)
+    leads.add_argument("--limit", type=int, default=100, help="rows to keep (newest first)")
+    leads.add_argument("--scan", type=int, default=1000,
+                       help="how many matches to fetch before sorting (default 1000)")
+    leads.add_argument("--postcode-area", help="keep only these areas, e.g. M or M,SK")
     leads.add_argument("--sample", type=int, default=0, help="print N lines for an email")
     leads.add_argument("--exclude-dormant", action="store_true", help="drop SIC 99999")
     leads.add_argument("--out")
@@ -260,6 +306,7 @@ def build_parser():
     recipients.add_argument("--min-years", type=float, default=2.0,
                             help="only firms registered at least this long ago")
     recipients.add_argument("--limit", type=int, default=100)
+    recipients.add_argument("--postcode-area", help="keep only these areas, e.g. M or M,SK")
     recipients.add_argument("--out")
     return parser
 

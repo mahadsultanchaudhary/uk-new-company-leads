@@ -44,11 +44,17 @@ Get later updates with `git pull`.
 
 ```
 # Companies registered in the last 30 days in a city (CSV + 10 lines for an email)
-python3 ch_leads.py leads --city Manchester --days 30 --limit 100 --sample 10 --exclude-dormant
+python3 ch_leads.py leads --city Manchester --postcode-area M --days 30 --limit 100 --sample 10 --exclude-dormant
 
 # Firms to email: Ltd, active, registered at least 2 years ago
-python3 ch_leads.py recipients --city Manchester --kind accountants --limit 100
+python3 ch_leads.py recipients --city Manchester --postcode-area M --kind accountants --limit 100
 ```
+
+The API returns the oldest matches first, so `leads` fetches up to `--scan` matches (default 1000), sorts them newest first, and keeps the newest `--limit`. If it prints a note that the scan limit was reached, raise `--scan` or shorten `--days`.
+
+`--city` is a text match on the registered address, so "Manchester" can also match something like "Manchester Road, Bolton". `--postcode-area` keeps only the right postcodes. Common areas: Manchester `M`, Birmingham `B`, Leeds `LS`, Liverpool `L`, Sheffield `S`, Bristol `BS`, Glasgow `G`, Edinburgh `EH`, Newcastle `NE`, Nottingham `NG`. Use a comma for more than one, e.g. `M,SK`.
+
+If a company's "town" field holds a street or estate name, the tool leaves the town blank and the output shows only the postcode district.
 
 `--kind` can be `accountants`, `insurance` or `webdesign`. The SIC codes behind each are approximate, so check a few results by eye.
 

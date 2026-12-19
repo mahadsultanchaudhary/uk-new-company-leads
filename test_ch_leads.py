@@ -61,6 +61,66 @@ class PureFunctionTests(unittest.TestCase):
         self.assertIn("EXAMPLE 1 LTD (company no. 00000001)", text)
 
 
+class RealWorldRegressionTests(unittest.TestCase):
+    """Problems seen in the first live run."""
+
+    def test_street_names_are_not_towns(self):
+        for bad in ("Aldow Enterprise Park Blackett Street", "Unit 4", "Trading Estate",
+                    "10 Oxford Road", "A" * 40):
+            self.assertEqual(ch_leads.clean_town(bad), "", bad)
+        for good in ("Manchester", "Newcastle upon Tyne", "St. Helens", "Milton Keynes"):
+            self.assertEqual(ch_leads.clean_town(good), good)
+
+    def test_street_in_locality_never_reaches_output(self):
+        item = fake_item(1)
+        item["registered_office_address"]["locality"] = "Aldow Enterprise Park Blackett Street"
+        row = ch_leads.shape(item)
+        self.assertEqual(row["town"], "")
+        self.assertNotIn("Blackett", ch_leads.sample_text([row], 1))
+        self.assertIn("M4", ch_leads.sample_text([row], 1))
+
+    def test_postcode_area_filter(self):
+        self.assertTrue(ch_leads.in_postcode_areas("M40", ["M"]))
+        self.assertTrue(ch_leads.in_postcode_areas("M1", ["M", "SK"]))
+        self.assertFalse(ch_leads.in_postcode_areas("ME4", ["M"]))   # Medway is not Manchester
+        self.assertFalse(ch_leads.in_postcode_areas("BL1", ["M"]))
+        self.assertTrue(ch_leads.in_postcode_areas("BL1", None))
+        self.assertFalse(ch_leads.in_postcode_areas("", ["M"]))
+
+    def test_oldest_first_api_still_yields_newest_leads(self):
+        # The live API returned the oldest matches first. 30 companies, oldest first.
+        items = [fake_item(n) for n in range(1, 31)]
+        api = mock.Mock(return_value={"items": items})
+        with tempfile.TemporaryDirectory() as tmp:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rows = ch_leads.main(
+                    ["leads", "--city", "Manchester", "--limit", "5", "--out", f"{tmp}/a.csv"],
+                    api=api, key_loader=lambda: "k")
+        self.assertEqual([r["incorporated"] for r in rows],
+                         ["2026-01-30", "2026-01-29", "2026-01-28", "2026-01-27", "2026-01-26"])
+        self.assertIn("Scanned 30 companies, kept the newest 5", err.getvalue())
+
+    def test_leads_fetches_more_than_limit_before_sorting(self):
+        api = mock.Mock(return_value={"items": []})
+        with tempfile.TemporaryDirectory() as tmp, \
+             contextlib.redirect_stderr(io.StringIO()):
+            ch_leads.main(["leads", "--city", "Leeds", "--limit", "5", "--out", f"{tmp}/a.csv"],
+                          api=api, key_loader=lambda: "k")
+        self.assertEqual(api.call_args[0][1]["size"], 100)  # a full page, not just 5
+
+    def test_postcode_area_applies_to_leads(self):
+        bolton = fake_item(2)
+        bolton["registered_office_address"]["postal_code"] = "BL1 2AB"
+        api = mock.Mock(return_value={"items": [fake_item(1), bolton]})
+        with tempfile.TemporaryDirectory() as tmp, \
+             contextlib.redirect_stderr(io.StringIO()):
+            rows = ch_leads.main(
+                ["leads", "--city", "Manchester", "--postcode-area", "M", "--out", f"{tmp}/a.csv"],
+                api=api, key_loader=lambda: "k")
+        self.assertEqual([r["company_number"] for r in rows], ["00000001"])
+
+
 class SearchTests(unittest.TestCase):
     def test_paginates_until_limit(self):
         calls = []
@@ -176,7 +236,7 @@ class CliTests(unittest.TestCase):
             text = target.read_text()
         self.assertEqual([r["company_number"] for r in rows], ["00000009", "00000005", "00000003"])
         self.assertEqual(len(out.strip().splitlines()), 2)
-        self.assertIn("Found 3 companies", err)
+        self.assertIn("Scanned 3 companies, kept the newest 3", err)
         self.assertEqual(api.call_args[0][1]["location"], "Manchester")
         self.assertNotIn("Private Street", text)
 
