@@ -1,0 +1,211 @@
+"""Offline tests. They use fake API responses, so no key or network is needed.
+
+Run:  python3 -m unittest -v
+"""
+import contextlib
+import datetime as dt
+import io
+import os
+import tempfile
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest import mock
+
+import ch_leads
+
+
+def fake_item(n, **overrides):
+    item = {
+        "company_name": f"EXAMPLE {n} LTD",
+        "company_number": f"{n:08d}",
+        "company_status": "active",
+        "company_type": "ltd",
+        "date_of_creation": f"2026-01-{n:02d}",
+        "sic_codes": ["62012"],
+        "registered_office_address": {
+            "address_line_1": "1 Private Street",
+            "locality": "Manchester",
+            "postal_code": "M4 1AB",
+        },
+    }
+    item.update(overrides)
+    return item
+
+
+class PureFunctionTests(unittest.TestCase):
+    def test_postcode_district(self):
+        self.assertEqual(ch_leads.postcode_district("M4 1AB"), "M4")
+        self.assertEqual(ch_leads.postcode_district("sw1a 1aa"), "SW1A")
+        self.assertEqual(ch_leads.postcode_district("M41AB"), "M4")
+        self.assertEqual(ch_leads.postcode_district(None), "")
+
+    def test_shape_drops_street_address(self):
+        row = ch_leads.shape(fake_item(5))
+        self.assertEqual(row["town"], "Manchester")
+        self.assertEqual(row["postcode_district"], "M4")
+        self.assertNotIn("Private Street", " ".join(row.values()))
+        self.assertNotIn("1AB", " ".join(row.values()))
+        self.assertTrue(row["companies_house_url"].endswith("00000005"))
+
+    def test_shape_handles_missing_fields(self):
+        row = ch_leads.shape({"company_name": "X LTD", "company_number": "1"})
+        self.assertEqual(row["town"], "")
+        self.assertEqual(row["sic_codes"], "")
+
+    def test_sample_text_has_no_links(self):
+        rows = [ch_leads.shape(fake_item(n)) for n in (1, 2, 3)]
+        text = ch_leads.sample_text(rows, 2)
+        self.assertEqual(len(text.splitlines()), 2)
+        self.assertNotIn("http", text)
+        self.assertIn("EXAMPLE 1 LTD (company no. 00000001)", text)
+
+
+class SearchTests(unittest.TestCase):
+    def test_paginates_until_limit(self):
+        calls = []
+
+        def api(key, params):
+            calls.append(dict(params))
+            start, size = params["start_index"], params["size"]
+            return {"items": [fake_item(i + 1) for i in range(start, start + size)]}
+
+        with mock.patch("ch_leads.time.sleep"):
+            result = ch_leads.search("k", location="Manchester", limit=250, api=api)
+        self.assertEqual(len(result), 250)
+        self.assertEqual([c["start_index"] for c in calls], [0, 100, 200])
+        self.assertEqual(calls[2]["size"], 50)
+        self.assertEqual(calls[0]["company_type"], ["ltd"])
+        self.assertEqual(calls[0]["company_status"], ["active"])
+
+    def test_stops_on_short_page(self):
+        api = mock.Mock(return_value={"items": [fake_item(1), fake_item(2)]})
+        result = ch_leads.search("k", limit=100, api=api)
+        self.assertEqual(len(result), 2)
+        self.assertEqual(api.call_count, 1)
+
+    def test_empty_results(self):
+        self.assertEqual(ch_leads.search("k", api=lambda k, p: {"items": []}), [])
+
+    def test_filters_are_sent(self):
+        api = mock.Mock(return_value={"items": []})
+        ch_leads.search("k", location="Leeds", sic_codes=["69201", "69202"],
+                        incorporated_from=dt.date(2026, 1, 1),
+                        incorporated_to=dt.date(2026, 1, 31), api=api)
+        params = api.call_args[0][1]
+        self.assertEqual(params["location"], "Leeds")
+        self.assertEqual(params["sic_codes"], ["69201", "69202"])
+        self.assertEqual(params["incorporated_from"], "2026-01-01")
+        self.assertEqual(params["incorporated_to"], "2026-01-31")
+
+
+class ApiGetTests(unittest.TestCase):
+    def http_error(self, code):
+        return urllib.error.HTTPError("u", code, "msg", {}, io.BytesIO(b"{}"))
+
+    def test_404_means_no_results(self):
+        opener = mock.Mock(side_effect=self.http_error(404))
+        self.assertEqual(ch_leads.api_get("k", {}, opener=opener)["items"], [])
+
+    def test_401_message_never_contains_key(self):
+        opener = mock.Mock(side_effect=self.http_error(401))
+        with self.assertRaises(ch_leads.ApiError) as ctx:
+            ch_leads.api_get("SECRET-KEY-123", {}, opener=opener)
+        self.assertNotIn("SECRET-KEY-123", str(ctx.exception))
+
+    def test_429_retries_then_succeeds(self):
+        ok = mock.MagicMock()
+        ok.__enter__.return_value = io.BytesIO(b'{"items": [], "hits": "0"}')
+        opener = mock.Mock(side_effect=[self.http_error(429), ok])
+        sleep = mock.Mock()
+        result = ch_leads.api_get("k", {}, opener=opener, sleep=sleep)
+        self.assertEqual(result["hits"], "0")
+        sleep.assert_called_once_with(60)
+
+    def test_auth_header_is_basic_with_blank_password(self):
+        seen = {}
+
+        def opener(request, timeout):
+            seen["auth"] = request.get_header("Authorization")
+            seen["url"] = request.full_url
+            return io.BytesIO(b'{"items": []}')
+
+        ch_leads.api_get("abc", {"company_type": ["ltd"], "size": 5}, opener=opener)
+        self.assertEqual(seen["auth"], "Basic YWJjOg==")  # base64("abc:")
+        self.assertIn("company_type=ltd", seen["url"])
+
+
+class KeyLoadingTests(unittest.TestCase):
+    def test_reads_env_var(self):
+        with mock.patch.dict(os.environ, {"COMPANIES_HOUSE_API_KEY": " abc "}):
+            self.assertEqual(ch_leads.load_key(), "abc")
+
+    def test_reads_dotenv_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, ".env").write_text('COMPANIES_HOUSE_API_KEY="from-file"\n')
+            with mock.patch.dict(os.environ, {}, clear=True), \
+                 mock.patch("ch_leads.Path.cwd", return_value=Path(tmp)), \
+                 mock.patch("ch_leads.__file__", str(Path(tmp, "x.py"))):
+                self.assertEqual(ch_leads.load_key(), "from-file")
+
+    def test_missing_key_exits_with_help(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {}, clear=True), \
+                 mock.patch("ch_leads.Path.cwd", return_value=Path(tmp)), \
+                 mock.patch("ch_leads.__file__", str(Path(tmp, "x.py"))):
+                with self.assertRaises(SystemExit) as ctx:
+                    ch_leads.load_key()
+        self.assertIn(".env", str(ctx.exception))
+
+
+class CliTests(unittest.TestCase):
+    def run_cli(self, argv, items):
+        api = mock.Mock(return_value={"items": items})
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rows = ch_leads.main(argv, api=api, key_loader=lambda: "k")
+        return rows, out.getvalue(), err.getvalue(), api
+
+    def test_leads_writes_csv_sorted_newest_first_and_prints_sample(self):
+        items = [fake_item(3), fake_item(9), fake_item(5)]
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp, "sub", "leads.csv")
+            rows, out, err, api = self.run_cli(
+                ["leads", "--city", "Manchester", "--sample", "2", "--out", str(target)], items)
+            self.assertTrue(target.is_file())
+            text = target.read_text()
+        self.assertEqual([r["company_number"] for r in rows], ["00000009", "00000005", "00000003"])
+        self.assertEqual(len(out.strip().splitlines()), 2)
+        self.assertIn("Found 3 companies", err)
+        self.assertEqual(api.call_args[0][1]["location"], "Manchester")
+        self.assertNotIn("Private Street", text)
+
+    def test_exclude_dormant(self):
+        items = [fake_item(1, sic_codes=["99999"]), fake_item(2)]
+        with tempfile.TemporaryDirectory() as tmp:
+            rows, *_ = self.run_cli(
+                ["leads", "--city", "Leeds", "--exclude-dormant", "--out", f"{tmp}/a.csv"], items)
+        self.assertEqual(len(rows), 1)
+
+    def test_recipients_uses_kind_and_min_age(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rows, out, err, api = self.run_cli(
+                ["recipients", "--city", "Leeds", "--kind", "accountants",
+                 "--out", f"{tmp}/r.csv"], [fake_item(1)])
+        params = api.call_args[0][1]
+        self.assertEqual(params["sic_codes"], ["69201", "69202", "69203"])
+        self.assertLess(dt.date.fromisoformat(params["incorporated_to"]),
+                        dt.date.today() - dt.timedelta(days=700))
+        self.assertIn("contact_scan.py", err)
+
+    def test_api_error_becomes_clean_exit(self):
+        def boom(key, params):
+            raise ch_leads.ApiError("HTTP 500 from Companies House.")
+        with self.assertRaises(SystemExit) as ctx:
+            with contextlib.redirect_stderr(io.StringIO()):
+                ch_leads.main(["leads", "--city", "X"], api=boom, key_loader=lambda: "k")
+        self.assertIn("HTTP 500", str(ctx.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()
