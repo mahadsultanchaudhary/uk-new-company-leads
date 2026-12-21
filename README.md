@@ -82,16 +82,16 @@ CSV columns: company name, company number, registered date, SIC codes, town, pos
 
 ## Email template (plain text, no links)
 
-Subject: 10 new [City] limited companies registered this month
+Subject: 10 new [City] limited companies registered this week
 
 ```
 Hi,
 
-I look at newly registered UK limited companies on Companies House. These 10 were registered in [City] in the last 30 days:
+I look at newly registered UK limited companies on Companies House. These 10 were registered in [City] in the last 7 days:
 
 [paste the --sample output here]
 
-If [Firm name] takes on new startups, I can send you up to 100 like this each month for [City] (and any industries you choose) as a spreadsheet, for £50 for the first month. I can refresh it weekly after that.
+If [Firm name] takes on new startups, I can send you every one I find registered in [City] over the last month (about [N] companies, which I can filter to the industries you choose) as a spreadsheet for £50. I can refresh it weekly after that.
 
 Would that be useful?
 
@@ -101,8 +101,16 @@ Freelance developer. I'm on LinkedIn and GitHub under the same name.
 I found this address on your website. If you'd rather not hear from me, reply "no" and I won't write again.
 ```
 
+Before you send, get the real count for [N] with a 30-day run:
+
+```
+python3 ch_leads.py leads --city Manchester --postcode-area M --days 30 --scan 3000 --limit 5000 --exclude-dormant
+```
+
+Use the "Kept the newest N" number it prints. Volumes are large (about 450 new Manchester companies a week before filtering), so the value is in the filter, not the count: offer to cut the list to the industries the buyer sells to, using `--sic`.
+
 ## Price ladder
 
-- First month: £50 for up to 100 companies.
+- First month: £50 for the full month's list, filtered to their industries.
 - Weekly refresh: about £35 a month.
-- If they say it is too much: £30 for 50 companies.
+- If they say it is too much: £30 for one week's list.
